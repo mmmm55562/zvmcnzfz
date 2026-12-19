@@ -28,6 +28,12 @@ label{display:block;margin:12px 0 4px}
 select{width:100%}
 pre{white-space:pre-wrap;font:13px/1.4 monospace;color:#aaa;margin:16px 0}
 a{color:#ddd}
+.grp{margin:24px 0 0;color:#fff;border-top:1px solid #444;padding-top:12px}
+.note{font-size:13px;color:#999;margin:8px 0}
+#menu input[type=range]{width:100%;margin:0 0 6px}
+#row,#row2{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#row2{margin-top:8px;justify-content:center}
+#photo,#rec{width:110px}
 </style>
 </head>
 <body>
@@ -45,15 +51,19 @@ a{color:#ddd}
     <div id="zrow"><span id="zlabel">1.0x</span><input id="zoom" type="range" min="1" max="4" step="0.1" value="1"></div>
     <div id="row">
       <button id="torch">Light: off</button>
-      <button id="rec">Record</button>
+      <button id="strobe">Strobe: off</button>
       <button id="lens">Lens</button>
+    </div>
+    <div id="row2">
+      <button id="photo">Photo</button>
+      <button id="rec">Record</button>
     </div>
   </div>
 
   <div id="menu" class="hide">
     <button id="menuClose">Close</button>
     <label for="res">Resolution</label>
-    <select id="res"><option value="720">720p</option><option value="1080">1080p</option></select>
+    <select id="res"><option value="240">240p</option><option value="360">360p</option><option value="420">420p</option><option value="480">480p</option><option value="720">720p</option><option value="1080">1080p</option></select>
     <label for="look">Image look</label>
     <select id="look"><option value="1">2000s digital camera</option><option value="0">None (direct from camera)</option></select>
     <label for="ratio">Aspect ratio (look only)</label>
@@ -62,6 +72,17 @@ a{color:#ddd}
     <select id="audio"><option value="1">On</option><option value="0">Off</option></select>
     <label for="lensSel">Camera</label>
     <select id="lensSel"></select>
+    <div class="grp">Strobe and flash</div>
+    <div id="stBox"></div>
+    <div class="note">Strobe flashing can trigger seizures in photosensitive people. Real speed is limited by the phone's torch response (usually about 5 to 8 per second).</div>
+    <label for="fpflash">Photo flash (one single flash)</label>
+    <select id="fpflash"><option value="1">On</option><option value="0">Off</option></select>
+    <div class="grp">Look adjustments (live, apply to video and photos)</div>
+    <label for="stamp">Date stamp</label>
+    <select id="stamp"><option value="0">Off</option><option value="1">On</option></select>
+    <div id="fxBox"></div>
+    <button id="fxReset">Reset look</button>
+    <div class="note">Adjustments have no effect when Image look is None.</div>
     <pre id="info"></pre>
   </div>
 
@@ -80,10 +101,20 @@ var S={open:false,res:720,look:true,ratio:'43',audio:true,deviceId:null,stream:n
   rec:null,chunks:[],recording:false,torch:false,zoom:1,zoomType:'none',t0:0,gen:0,mime:'',devices:[],
   last:null,lastName:'',wake:null,starting:false};
 
-try{var sv=JSON.parse(localStorage.getItem('cam')||'{}');
-  if(sv.res)S.res=sv.res;if(sv.look!==undefined)S.look=sv.look;if(sv.ratio)S.ratio=sv.ratio;if(sv.audio!==undefined)S.audio=sv.audio;
+var FX_DEF=[['soft','Softness',0,3,0.1,0.5],['detail','Detail loss',0,60,1,12],['contrast','Contrast',70,130,1,94],['sat','Saturation',30,140,1,86],['bright','Brightness',80,130,1,108],['bloom','Highlight bloom',0,100,1,25],['warm','Warmth',-50,50,1,8],['vig','Vignette',0,100,1,15],['noise','Noise',0,30,1,6]];
+var FX={},ST={hz:4};FX_DEF.forEach(function(d){FX[d[0]]=d[5]});
+S.stamp=false;S.flashPhoto=true;S.strobeOn=false;S.sg=0;S.strobeP=null;
+try{var sv=JSON.parse(localStorage.getItem('cam2')||'{}');
+ if(sv.res)S.res=sv.res;if(sv.ratio)S.ratio=sv.ratio;
+ ['look','audio','stamp','flashPhoto'].forEach(function(k){if(sv[k]!==undefined)S[k]=sv[k]});
+ if(sv.fx)for(var k in sv.fx)if(k in FX)FX[k]=sv.fx[k];
+ if(sv.hz)ST.hz=sv.hz;
 }catch(e){}
-function persist(){try{localStorage.setItem('cam',JSON.stringify({res:S.res,look:S.look,ratio:S.ratio,audio:S.audio}))}catch(e){}}
+function persist(){try{localStorage.setItem('cam2',JSON.stringify({res:S.res,look:S.look,ratio:S.ratio,audio:S.audio,stamp:S.stamp,flashPhoto:S.flashPhoto,fx:FX,hz:ST.hz}))}catch(e){}}
+function wait(ms){return new Promise(function(r){setTimeout(r,ms)})}
+function ts(){var d=new Date();return d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'_'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds())}
+function dl(blob,name){var u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},120000)}
+function br(){var r=S.res;return r>=1080?10e6:r>=720?5e6:r>=420?2.5e6:r>=360?1.2e6:0.8e6}
 function msg(t){$('msg').textContent=t||''}
 function pad(n){return (n<10?'0':'')+n}
 
@@ -96,12 +127,12 @@ var tiles=[];
 
 /* ---------- camera ---------- */
 function stopStream(){
-  S.gen++;
+  S.gen++;S.strobeOn=false;S.sg++;
   if(S.stream){S.stream.getTracks().forEach(function(t){t.onended=null;t.stop()})}
   S.stream=null;S.track=null;S.caps={};S.torch=false;vid.srcObject=null;
 }
 function buildConstraints(relax){
-  var h=S.res,w=h===1080?1920:1280;
+  var h=S.res,w=Math.round(h*16/9);
   var v={width:{ideal:w},height:{ideal:h},frameRate:{ideal:30,max:30}};
   if(relax){v={};}
   if(S.deviceId)v.deviceId={exact:S.deviceId};else v.facingMode={ideal:'environment'};
@@ -195,14 +226,52 @@ $('zoom').addEventListener('input',function(){
   if(S.zoomType==='track'&&S.track){S.track.applyConstraints({advanced:[{zoom:v}]}).catch(function(){})}
 });
 async function setTorch(on){
+  if(S.strobeOn)strobeStop();
+  if(S.strobeP)await S.strobeP;
   if(!S.track||!S.caps.torch){return false}
   try{await S.track.applyConstraints({advanced:[{torch:on}]});S.torch=on;updateUI();return true}
   catch(e){msg('Light could not be switched.');return false}
 }
-$('torch').onclick=function(){setTorch(!S.torch)};
+function strobeStop(){S.strobeOn=false;S.sg++}
+async function lightOff(){strobeStop();if(S.strobeP)await S.strobeP;if(S.torch)await setTorch(false)}
+async function strobeStart(){
+  if(!S.caps.torch||S.strobeOn||!S.track)return;
+  if(S.torch)await setTorch(false);
+  S.strobeOn=true;var g=++S.sg,tr=S.track;updateUI();
+  S.strobeP=(async function(){
+    var on=false;
+    while(S.strobeOn&&g===S.sg){
+      on=!on;var t=performance.now();
+      try{await tr.applyConstraints({advanced:[{torch:on}]})}catch(e){S.strobeOn=false;msg('Strobe failed on this phone.');break}
+      S.torch=on;
+      var rem=500/ST.hz-(performance.now()-t);if(rem>0)await wait(rem);
+    }
+    try{await tr.applyConstraints({advanced:[{torch:false}]})}catch(e){}
+    S.torch=false;updateUI();
+  })();
+}
+$('torch').onclick=function(){if(S.strobeOn)lightOff();else setTorch(!S.torch)};
+$('strobe').onclick=function(){if(S.strobeOn)lightOff();else strobeStart()};
+
+/* ---------- photo: one single flash ---------- */
+async function takePhoto(){
+  var vw=vid.videoWidth,vh=vid.videoHeight;
+  if(!S.stream||!vw){msg('Camera not ready.');return}
+  var pulse=S.flashPhoto&&S.caps.torch&&!S.torch&&!S.strobeOn&&!S.recording;
+  if(pulse){if(await setTorch(true))await wait(250);else pulse=false}
+  var cv=document.createElement('canvas'),c=cv.getContext('2d');
+  if(S.look){
+    var ar=S.ratio==='43'?(vh>vw?3/4:4/3):vw/vh,cw,ch;
+    if(vw/vh>ar){ch=vh;cw=Math.round(vh*ar)}else{cw=vw;ch=Math.round(vw/ar)}
+    cv.width=cw;cv.height=ch;render(c,vid,vw,vh,cw,ch,S.zoomType==='crop'?S.zoom:1);
+  }else{cv.width=vw;cv.height=vh;c.drawImage(vid,0,0)}
+  if(pulse)setTorch(false);
+  cv.toBlob(function(b){if(!b){msg('Photo failed.');return}var n='IMG_'+ts()+'.jpg';dl(b,n);msg('Saved '+n+' ('+cv.width+'x'+cv.height+')')},'image/jpeg',0.92);
+}
+$('photo').onclick=takePhoto;
 
 /* ---------- processed view (late-2000s look) ---------- */
-var FILTER='blur(0.5px) contrast(0.94) saturate(0.86) brightness(1.08)';
+
 function setupView(){
   vid.classList.toggle('off',S.look);view.classList.toggle('hide',!S.look);
 }
@@ -213,18 +282,51 @@ function layout(){
   if(view.width!==cw||view.height!==ch){view.width=cw;view.height=ch}
   return true;
 }
+var sm=document.createElement('canvas'),sm2=document.createElement('canvas');
+function render(c,src,vw,vh,cw,ch,zoom){
+  var ar=cw/ch,sw,sh,k=ch/720;
+  if(vw/vh>ar){sh=vh;sw=vh*ar}else{sw=vw;sh=vw/ar}
+  sw/=zoom;sh/=zoom;
+  c.imageSmoothingEnabled=true;
+  c.filter='blur('+(FX.soft*k).toFixed(2)+'px) contrast('+FX.contrast+'%) saturate('+FX.sat+'%) brightness('+FX.bright+'%)';
+  c.drawImage(src,(vw-sw)/2,(vh-sh)/2,sw,sh,0,0,cw,ch);
+  c.filter='none';
+  if(FX.detail>0){ // lose fine detail like a small sensor + compression
+    var f=1-FX.detail/100,w=Math.max(8,cw*f|0),h=Math.max(8,ch*f|0);
+    if(sm2.width!==w||sm2.height!==h){sm2.width=w;sm2.height=h}
+    var s2=sm2.getContext('2d');s2.drawImage(c.canvas,0,0,w,h);c.drawImage(sm2,0,0,cw,ch);
+  }
+  if(FX.bloom>0){ // mild blown highlights
+    var bw=Math.max(8,cw/4|0),bh=Math.max(8,ch/4|0);
+    if(sm.width!==bw||sm.height!==bh){sm.width=bw;sm.height=bh}
+    var s=sm.getContext('2d');s.filter='contrast(170%) brightness(85%)';s.drawImage(c.canvas,0,0,bw,bh);s.filter='none';
+    c.globalCompositeOperation='screen';c.globalAlpha=FX.bloom/100*0.6;c.drawImage(sm,0,0,cw,ch);
+    c.globalAlpha=1;c.globalCompositeOperation='source-over';
+  }
+  if(FX.warm!==0){
+    c.globalCompositeOperation='soft-light';
+    c.fillStyle=FX.warm>0?'rgba(255,140,30,'+(FX.warm/50*0.35)+')':'rgba(60,140,255,'+(-FX.warm/50*0.35)+')';
+    c.fillRect(0,0,cw,ch);c.globalCompositeOperation='source-over';
+  }
+  if(FX.vig>0){
+    var g=c.createRadialGradient(cw/2,ch/2,Math.min(cw,ch)*0.35,cw/2,ch/2,Math.hypot(cw,ch)/2);
+    g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(0,0,0,'+(FX.vig/100*0.6)+')');
+    c.fillStyle=g;c.fillRect(0,0,cw,ch);
+  }
+  if(FX.noise>0){
+    var rx=Math.random()*128|0,ry=Math.random()*128|0;
+    c.save();c.globalAlpha=FX.noise/100;c.translate(rx,ry);c.fillStyle=tiles[Math.random()*4|0];c.fillRect(-rx,-ry,cw,ch);c.restore();
+  }
+  if(S.stamp){
+    var d=new Date(),t='\u2019'+(''+d.getFullYear()).slice(2)+' '+pad(d.getMonth()+1)+' '+pad(d.getDate());
+    c.font='bold '+Math.round(ch*0.045)+'px monospace';c.textAlign='right';c.textBaseline='bottom';
+    c.fillStyle='#ff9a2e';c.fillText(t,cw-ch*0.04,ch-ch*0.04);
+  }
+}
 function draw(){
   var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return;
   if(!S.recording)layout();
-  var cw=view.width,ch=view.height,ar=cw/ch,sw,sh;
-  if(vw/vh>ar){sh=vh;sw=vh*ar}else{sw=vw;sh=vw/ar}
-  if(S.zoomType==='crop'){sw/=S.zoom;sh/=S.zoom}
-  ctx.filter=FILTER;
-  ctx.drawImage(vid,(vw-sw)/2,(vh-sh)/2,sw,sh,0,0,cw,ch);
-  ctx.filter='none';
-  var rx=Math.random()*128|0,ry=Math.random()*128|0;
-  ctx.save();ctx.globalAlpha=0.06;ctx.translate(rx,ry);
-  ctx.fillStyle=tiles[Math.random()*4|0];ctx.fillRect(-rx,-ry,cw,ch);ctx.restore();
+  render(ctx,vid,vw,vh,view.width,view.height,S.zoomType==='crop'?S.zoom:1);
 }
 function startLoop(){
   if(!S.look)return;
@@ -252,7 +354,7 @@ async function startRecording(){
     out=new MediaStream(cs.getVideoTracks().concat(S.stream.getAudioTracks()));
   }
   S.mime=pickMime();S.chunks=[];
-  var o={videoBitsPerSecond:S.res===1080?10e6:5e6,audioBitsPerSecond:128000};
+  var o={videoBitsPerSecond:br(),audioBitsPerSecond:128000};
   if(S.mime)o.mimeType=S.mime;
   try{S.rec=new MediaRecorder(out,o)}
   catch(e){try{S.rec=new MediaRecorder(out)}catch(e2){msg('Recorder failed: '+e2.message);return}}
@@ -260,7 +362,7 @@ async function startRecording(){
   S.rec.onerror=function(){msg('Recorder error. Saving what was captured.');stopRecording()};
   S.rec.start(1000);
   S.recording=true;S.t0=performance.now();
-  if(S.caps.torch)setTorch(true);
+  if(S.caps.torch&&!S.strobeOn)setTorch(true);
   try{if(navigator.wakeLock)S.wake=await navigator.wakeLock.request('screen')}catch(e){}
   msg('Recording '+(S.rec.mimeType||''));
   updateUI();
@@ -270,13 +372,12 @@ function stopRecording(){
     var r=S.rec;
     if(!r||r.state==='inactive'||!S.recording){res();return}
     S.recording=false;
-    if(S.torch)setTorch(false);
     r.onstop=function(){
       var type=(r.mimeType||S.mime||'video/webm').split(';')[0];
       var blob=new Blob(S.chunks,{type:type});S.chunks=[];S.rec=null;
       if(S.wake){try{S.wake.release()}catch(e){}S.wake=null}
       if(blob.size>0)saveBlob(blob,type);else msg('Recording is empty. Nothing saved.');
-      updateUI();res();
+      lightOff().then(function(){updateUI();res()});
     };
     try{r.stop()}catch(e){r.onstop()}
   });
@@ -311,6 +412,8 @@ function updateUI(){
   var t=$('torch');
   t.textContent=S.caps.torch?('Light: '+(S.torch?'on':'off')):'Light: n/a';
   t.disabled=!S.caps.torch;
+  var sb=$('strobe');sb.textContent=S.caps.torch?('Strobe: '+(S.strobeOn?'on':'off')):'Strobe: n/a';sb.disabled=!S.caps.torch;
+  $('photo').disabled=!S.stream;$('stamp').value=S.stamp?'1':'0';$('fpflash').value=S.flashPhoto?'1':'0';
   var multi=backLenses().length>1;
   $('lens').disabled=rec||!multi;
   $('lens').textContent=multi?'Lens':'Lens: 1';
@@ -331,6 +434,20 @@ function info(){
    'Cameras listed: '+S.devices.length+'\n'+
    'Digital zoom with look: crop-based (not optical).';
 }
+var sliders=[];
+function mk(box,store,key,label,min,max,step,unit){
+  var l=document.createElement('label'),i=document.createElement('input');
+  i.type='range';i.min=min;i.max=max;i.step=step;
+  i.oninput=function(){store[key]=parseFloat(i.value);l.textContent=label+': '+store[key]+unit;persist()};
+  box.appendChild(l);box.appendChild(i);sliders.push({i:i,l:l,store:store,key:key,label:label,unit:unit});
+}
+FX_DEF.forEach(function(d){mk($('fxBox'),FX,d[0],d[1],d[2],d[3],d[4],'')});
+mk($('stBox'),ST,'hz','Strobe speed',1,10,1,' per second');
+function sync(){sliders.forEach(function(x){x.i.value=x.store[x.key];x.l.textContent=x.label+': '+x.store[x.key]+x.unit})}
+sync();
+$('fxReset').onclick=function(){FX_DEF.forEach(function(d){FX[d[0]]=d[5]});sync();persist()};
+$('stamp').onchange=function(){S.stamp=this.value==='1';persist()};
+$('fpflash').onchange=function(){S.flashPhoto=this.value==='1';persist()};
 function menu(show){$('menu').classList.toggle('hide',!show);if(show)info()}
 $('menuBtn').onclick=function(){menu(true)};$('menuClose').onclick=function(){menu(false)};
 function change(k,fn){$(k).onchange=function(){fn(this.value);persist();restart()}}
@@ -356,6 +473,7 @@ function openCamera(){
 async function closeCamera(){
   S.open=false;
   await stopRecording();            // recorder finalized before tracks stop
+  await lightOff();
   stopStream();menu(false);
   $('start').classList.remove('hide');
   $('startMsg').textContent=S.last?('Camera is closed. Last video: '+S.lastName+' (saved to Downloads).'):'Camera is closed.';
