@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Camera</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#ddd;font:16px/1.3 Arial,Helvetica,sans-serif;overflow:hidden;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+#app{position:fixed;inset:0}
+#vid,#view{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.hide{display:none!important}
+#vid.off{visibility:hidden}
+#top,#bottom{position:absolute;left:0;right:0;background:#000;padding:8px 12px;box-sizing:border-box}
+#top{top:0;padding-top:calc(8px + env(safe-area-inset-top,0px));display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,.6)}
+#bottom{bottom:0;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px));background:rgba(0,0,0,.6)}
+#dot{display:inline-block;width:10px;height:10px;background:#c00;margin-right:6px}
+#row{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
+button,select{font:inherit;color:#ddd;background:#000;border:1px solid #888;border-radius:0;padding:10px 12px;min-height:44px}
+button:disabled{color:#666;border-color:#444}
+#rec{width:84px}
+#zrow{display:flex;align-items:center;gap:10px}
+#zoom{flex:1}
+#msg{font-size:14px;color:#aaa;min-height:18px;margin-bottom:6px}
+#menu,#start{position:absolute;inset:0;background:#000;overflow:auto;padding:calc(16px + env(safe-area-inset-top,0px)) 16px 16px;box-sizing:border-box}
+#start{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:12px}
+label{display:block;margin:12px 0 4px}
+select{width:100%}
+pre{white-space:pre-wrap;font:13px/1.4 monospace;color:#aaa;margin:16px 0}
+a{color:#ddd}
+</style>
+</head>
+<body>
+<div id="app">
+  <video id="vid" playsinline muted autoplay></video>
+  <canvas id="view" class="hide"></canvas>
+
+  <div id="top">
+    <span><span id="dot" class="hide"></span><span id="time">00:00</span></span>
+    <button id="menuBtn">Settings</button>
+  </div>
+
+  <div id="bottom">
+    <div id="msg"></div>
+    <div id="zrow"><span id="zlabel">1.0x</span><input id="zoom" type="range" min="1" max="4" step="0.1" value="1"></div>
+    <div id="row">
+      <button id="torch">Light: off</button>
+      <button id="rec">Record</button>
+      <button id="lens">Lens</button>
+    </div>
+  </div>
+
+  <div id="menu" class="hide">
+    <button id="menuClose">Close</button>
+    <label for="res">Resolution</label>
+    <select id="res"><option value="720">720p</option><option value="1080">1080p</option></select>
+    <label for="look">Image look</label>
+    <select id="look"><option value="1">2000s digital camera</option><option value="0">None (direct from camera)</option></select>
+    <label for="ratio">Aspect ratio (look only)</label>
+    <select id="ratio"><option value="43">4:3</option><option value="native">Native</option></select>
+    <label for="audio">Microphone</label>
+    <select id="audio"><option value="1">On</option><option value="0">Off</option></select>
+    <label for="lensSel">Camera</label>
+    <select id="lensSel"></select>
+    <pre id="info"></pre>
+  </div>
+
+  <div id="start">
+    <div id="startMsg">Camera is closed.</div>
+    <button id="open">Open camera</button>
+  </div>
+</div>
+
+<script>
+(function(){
+"use strict";
+var $=function(i){return document.getElementById(i)};
+var vid=$('vid'),view=$('view'),ctx=view.getContext('2d',{alpha:false});
+var S={open:false,res:720,look:true,ratio:'43',audio:true,deviceId:null,stream:null,track:null,caps:{},
+  rec:null,chunks:[],recording:false,torch:false,zoom:1,zoomType:'none',t0:0,gen:0,mime:'',devices:[],
+  last:null,lastName:'',wake:null,starting:false};
+
+try{var sv=JSON.parse(localStorage.getItem('cam')||'{}');
+  if(sv.res)S.res=sv.res;if(sv.look!==undefined)S.look=sv.look;if(sv.ratio)S.ratio=sv.ratio;if(sv.audio!==undefined)S.audio=sv.audio;
+}catch(e){}
+function persist(){try{localStorage.setItem('cam',JSON.stringify({res:S.res,look:S.look,ratio:S.ratio,audio:S.audio}))}catch(e){}}
+function msg(t){$('msg').textContent=t||''}
+function pad(n){return (n<10?'0':'')+n}
+
+/* ---------- noise tiles ---------- */
+var tiles=[];
+(function(){for(var k=0;k<4;k++){var c=document.createElement('canvas');c.width=c.height=128;
+  var x=c.getContext('2d'),d=x.createImageData(128,128);
+  for(var i=0;i<d.data.length;i+=4){var v=Math.random()*255;d.data[i]=d.data[i+1]=d.data[i+2]=v;d.data[i+3]=255}
+  x.putImageData(d,0,0);tiles.push(x.createPattern(c,'repeat'))}})();
+
+/* ---------- camera ---------- */
+function stopStream(){
+  S.gen++;
+  if(S.stream){S.stream.getTracks().forEach(function(t){t.onended=null;t.stop()})}
+  S.stream=null;S.track=null;S.caps={};S.torch=false;vid.srcObject=null;
+}
+function buildConstraints(relax){
+  var h=S.res,w=h===1080?1920:1280;
+  var v={width:{ideal:w},height:{ideal:h},frameRate:{ideal:30,max:30}};
+  if(relax){v={};}
+  if(S.deviceId)v.deviceId={exact:S.deviceId};else v.facingMode={ideal:'environment'};
+  return {video:v,audio:S.audio?{echoCancellation:false,noiseSuppression:false}:false};
+}
+async function getStream(){
+  var tries=[buildConstraints(false),buildConstraints(true)];
+  var last;
+  for(var i=0;i<tries.length;i++){
+    try{return await navigator.mediaDevices.getUserMedia(tries[i])}
+    catch(e){last=e;
+      if(e.name==='NotAllowedError'||e.name==='SecurityError')throw e;
+      if(S.audio&&(e.name==='NotFoundError')){ // maybe no mic
+        try{var c=tries[i];c.audio=false;return await navigator.mediaDevices.getUserMedia(c)}catch(e2){last=e2}}
+    }
+  }
+  throw last;
+}
+async function startCamera(){
+  if(S.starting)return;S.starting=true;
+  try{
+    if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      msg('Camera needs HTTPS and a browser with getUserMedia.');return;}
+    if(typeof MediaRecorder==='undefined'){msg('MediaRecorder is not supported. Recording unavailable.');}
+    stopStream();msg('Starting camera...');
+    var st;
+    try{st=await getStream()}catch(e){camError(e);return}
+    S.stream=st;S.track=st.getVideoTracks()[0];
+    S.track.onended=onTrackEnded;
+    vid.srcObject=st;
+    try{await vid.play()}catch(e){}
+    S.caps=(S.track.getCapabilities&&S.track.getCapabilities())||{};
+    var set=S.track.getSettings?S.track.getSettings():{};
+    if(set.deviceId)S.deviceId=set.deviceId;
+    await applyBase();
+    await listDevices();
+    setupZoom();setupView();updateUI();
+    var nm=set.width?(set.width+'x'+set.height+' @ '+Math.round(set.frameRate||0)+' fps'):'';
+    msg(nm);
+    startLoop();
+  }finally{S.starting=false}
+}
+function camError(e){
+  var m={NotAllowedError:'Camera permission denied. Allow camera access in browser site settings, then open again.',
+   SecurityError:'Camera blocked by browser security policy.',
+   NotFoundError:'No camera found.',
+   NotReadableError:'Camera is in use by another app.',
+   OverconstrainedError:'Camera cannot satisfy the requested settings.'}[e.name]||('Camera error: '+(e.message||e.name));
+  msg(m);updateUI();
+}
+async function applyBase(){
+  var adv=[],c=S.caps;
+  if(c.focusMode&&c.focusMode.indexOf('continuous')>=0)adv.push({focusMode:'continuous'});
+  if(c.exposureMode&&c.exposureMode.indexOf('continuous')>=0)adv.push({exposureMode:'continuous'});
+  if(c.whiteBalanceMode&&c.whiteBalanceMode.indexOf('continuous')>=0)adv.push({whiteBalanceMode:'continuous'});
+  for(var i=0;i<adv.length;i++){try{await S.track.applyConstraints({advanced:[adv[i]]})}catch(e){}}
+}
+async function listDevices(){
+  try{
+    var all=await navigator.mediaDevices.enumerateDevices();
+    S.devices=all.filter(function(d){return d.kind==='videoinput'});
+  }catch(e){S.devices=[]}
+  var sel=$('lensSel');sel.innerHTML='';
+  S.devices.forEach(function(d,i){
+    var o=document.createElement('option');o.value=d.deviceId;o.textContent=d.label||('Camera '+(i+1));
+    if(d.deviceId===S.deviceId)o.selected=true;sel.appendChild(o);
+  });
+}
+function backLenses(){
+  var b=S.devices.filter(function(d){return /back|rear|environment/i.test(d.label)});
+  return b.length?b:S.devices;
+}
+function onTrackEnded(){
+  if(S.recording){stopRecording().then(function(){msg('Camera stopped. Recording saved.')})}
+  else msg('Camera stopped by the system.');
+}
+
+/* ---------- zoom / torch ---------- */
+function setupZoom(){
+  var z=$('zoom'),c=S.caps;
+  S.zoom=1;
+  if(c.zoom&&c.zoom.max>c.zoom.min){
+    S.zoomType='track';z.min=c.zoom.min;z.max=c.zoom.max;z.step=c.zoom.step||0.1;z.value=c.zoom.min;S.zoom=c.zoom.min;z.disabled=false;
+  }else if(S.look){
+    S.zoomType='crop';z.min=1;z.max=4;z.step=0.1;z.value=1;z.disabled=false;
+  }else{S.zoomType='none';z.disabled=true}
+  $('zlabel').textContent=S.zoomType==='none'?'Zoom n/a':S.zoom.toFixed(1)+'x';
+}
+$('zoom').addEventListener('input',function(){
+  var v=parseFloat(this.value);S.zoom=v;$('zlabel').textContent=v.toFixed(1)+'x';
+  if(S.zoomType==='track'&&S.track){S.track.applyConstraints({advanced:[{zoom:v}]}).catch(function(){})}
+});
+async function setTorch(on){
+  if(!S.track||!S.caps.torch){return false}
+  try{await S.track.applyConstraints({advanced:[{torch:on}]});S.torch=on;updateUI();return true}
+  catch(e){msg('Light could not be switched.');return false}
+}
+$('torch').onclick=function(){setTorch(!S.torch)};
+
+/* ---------- processed view (late-2000s look) ---------- */
+var FILTER='blur(0.5px) contrast(0.94) saturate(0.86) brightness(1.08)';
+function setupView(){
+  vid.classList.toggle('off',S.look);view.classList.toggle('hide',!S.look);
+}
+function layout(){
+  var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw)return false;
+  var port=vh>vw,a=S.ratio==='43'?4/3:Math.max(vw,vh)/Math.min(vw,vh);
+  var sh=S.res,lg=Math.round(sh*a/2)*2,cw=port?sh:lg,ch=port?lg:sh;
+  if(view.width!==cw||view.height!==ch){view.width=cw;view.height=ch}
+  return true;
+}
+function draw(){
+  var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return;
+  if(!S.recording)layout();
+  var cw=view.width,ch=view.height,ar=cw/ch,sw,sh;
+  if(vw/vh>ar){sh=vh;sw=vh*ar}else{sw=vw;sh=vw/ar}
+  if(S.zoomType==='crop'){sw/=S.zoom;sh/=S.zoom}
+  ctx.filter=FILTER;
+  ctx.drawImage(vid,(vw-sw)/2,(vh-sh)/2,sw,sh,0,0,cw,ch);
+  ctx.filter='none';
+  var rx=Math.random()*128|0,ry=Math.random()*128|0;
+  ctx.save();ctx.globalAlpha=0.06;ctx.translate(rx,ry);
+  ctx.fillStyle=tiles[Math.random()*4|0];ctx.fillRect(-rx,-ry,cw,ch);ctx.restore();
+}
+function startLoop(){
+  if(!S.look)return;
+  var g=S.gen;
+  (function tick(){
+    if(g!==S.gen||!S.stream)return;
+    draw();
+    if(vid.requestVideoFrameCallback)vid.requestVideoFrameCallback(tick);else requestAnimationFrame(tick);
+  })();
+}
+
+/* ---------- recording ---------- */
+function pickMime(){
+  var t=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+  for(var i=0;i<t.length;i++){if(MediaRecorder.isTypeSupported(t[i]))return t[i]}
+  return '';
+}
+async function startRecording(){
+  if(!S.stream||typeof MediaRecorder==='undefined'){msg('Cannot record.');return}
+  var out=S.stream;
+  if(S.look){
+    if(!layout()){msg('Camera not ready.');return}
+    draw();
+    var cs=view.captureStream(30);
+    out=new MediaStream(cs.getVideoTracks().concat(S.stream.getAudioTracks()));
+  }
+  S.mime=pickMime();S.chunks=[];
+  var o={videoBitsPerSecond:S.res===1080?10e6:5e6,audioBitsPerSecond:128000};
+  if(S.mime)o.mimeType=S.mime;
+  try{S.rec=new MediaRecorder(out,o)}
+  catch(e){try{S.rec=new MediaRecorder(out)}catch(e2){msg('Recorder failed: '+e2.message);return}}
+  S.rec.ondataavailable=function(e){if(e.data&&e.data.size)S.chunks.push(e.data)};
+  S.rec.onerror=function(){msg('Recorder error. Saving what was captured.');stopRecording()};
+  S.rec.start(1000);
+  S.recording=true;S.t0=performance.now();
+  if(S.caps.torch)setTorch(true);
+  try{if(navigator.wakeLock)S.wake=await navigator.wakeLock.request('screen')}catch(e){}
+  msg('Recording '+(S.rec.mimeType||''));
+  updateUI();
+}
+function stopRecording(){
+  return new Promise(function(res){
+    var r=S.rec;
+    if(!r||r.state==='inactive'||!S.recording){res();return}
+    S.recording=false;
+    if(S.torch)setTorch(false);
+    r.onstop=function(){
+      var type=(r.mimeType||S.mime||'video/webm').split(';')[0];
+      var blob=new Blob(S.chunks,{type:type});S.chunks=[];S.rec=null;
+      if(S.wake){try{S.wake.release()}catch(e){}S.wake=null}
+      if(blob.size>0)saveBlob(blob,type);else msg('Recording is empty. Nothing saved.');
+      updateUI();res();
+    };
+    try{r.stop()}catch(e){r.onstop()}
+  });
+}
+function saveBlob(blob,type){
+  var d=new Date(),ext=type.indexOf('mp4')>=0?'mp4':'webm';
+  var name='VID_'+d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'_'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds())+'.'+ext;
+  S.last=blob;S.lastName=name;
+  var u=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(u)},120000);
+  var m=$('msg');m.textContent='Saved '+name+' ('+(blob.size/1048576).toFixed(1)+' MB). ';
+  var b=document.createElement('a');b.href='#';b.textContent='Save again';
+  b.onclick=function(ev){ev.preventDefault();saveBlob(S.last,type)};m.appendChild(b);
+}
+$('rec').onclick=function(){if(S.recording)stopRecording();else startRecording()};
+
+/* timer */
+setInterval(function(){
+  if(!S.recording){return}
+  var s=Math.floor((performance.now()-S.t0)/1000);
+  $('time').textContent=pad(Math.floor(s/60))+':'+pad(s%60);
+},250);
+
+/* ---------- UI ---------- */
+function updateUI(){
+  var rec=S.recording,ok=!!S.stream;
+  $('dot').classList.toggle('hide',!rec);
+  if(!rec)$('time').textContent='00:00';
+  $('rec').textContent=rec?'Stop':'Record';
+  $('rec').disabled=!ok;
+  var t=$('torch');
+  t.textContent=S.caps.torch?('Light: '+(S.torch?'on':'off')):'Light: n/a';
+  t.disabled=!S.caps.torch;
+  var multi=backLenses().length>1;
+  $('lens').disabled=rec||!multi;
+  $('lens').textContent=multi?'Lens':'Lens: 1';
+  ['res','look','ratio','audio','lensSel'].forEach(function(i){$(i).disabled=rec});
+  $('res').value=String(S.res);$('look').value=S.look?'1':'0';$('ratio').value=S.ratio;$('audio').value=S.audio?'1':'0';
+  info();
+}
+function info(){
+  var s=S.track&&S.track.getSettings?S.track.getSettings():{},c=S.caps;
+  function f(x){return x?'yes':'no'}
+  var mt=(typeof MediaRecorder!=='undefined')?(pickMime()||'browser default'):'none';
+  $('info').textContent=
+   'Actual: '+(s.width?s.width+'x'+s.height+' @ '+Math.round(s.frameRate||0)+' fps':'-')+'\n'+
+   'Recording size: '+(S.look&&view.width?view.width+'x'+view.height:'camera native')+'\n'+
+   'Format: '+mt+'\n'+
+   'Torch: '+f(c.torch)+'\nHardware zoom: '+f(c.zoom)+(c.zoom?' ('+c.zoom.min+'-'+c.zoom.max+')':'')+'\n'+
+   'Continuous focus: '+f(c.focusMode&&c.focusMode.indexOf('continuous')>=0)+'\n'+
+   'Cameras listed: '+S.devices.length+'\n'+
+   'Digital zoom with look: crop-based (not optical).';
+}
+function menu(show){$('menu').classList.toggle('hide',!show);if(show)info()}
+$('menuBtn').onclick=function(){menu(true)};$('menuClose').onclick=function(){menu(false)};
+function change(k,fn){$(k).onchange=function(){fn(this.value);persist();restart()}}
+change('res',function(v){S.res=parseInt(v,10)});
+change('look',function(v){S.look=v==='1'});
+change('ratio',function(v){S.ratio=v});
+change('audio',function(v){S.audio=v==='1'});
+$('lensSel').onchange=function(){S.deviceId=this.value;restart()};
+$('lens').onclick=function(){
+  var b=backLenses();if(b.length<2)return;
+  var i=b.findIndex(function(d){return d.deviceId===S.deviceId});
+  S.deviceId=b[(i+1)%b.length].deviceId;restart();
+};
+function restart(){if(S.open&&!S.recording)startCamera()}
+
+/* ---------- open / close / Back ---------- */
+function openCamera(){
+  if(S.open)return;
+  S.open=true;history.pushState({cam:1},'');   // added after a user tap, so Back respects it
+  $('start').classList.add('hide');
+  startCamera();
+}
+async function closeCamera(){
+  S.open=false;
+  await stopRecording();            // recorder finalized before tracks stop
+  stopStream();menu(false);
+  $('start').classList.remove('hide');
+  $('startMsg').textContent=S.last?('Camera is closed. Last video: '+S.lastName+' (saved to Downloads).'):'Camera is closed.';
+  updateUI();
+}
+$('open').onclick=openCamera;
+window.addEventListener('popstate',function(){
+  if(!S.open)return;
+  if(S.recording){
+    if(!confirm('Recording is in progress. Stop, save the video and exit?')){history.pushState({cam:1},'');return}
+  }
+  closeCamera();
+});
+window.addEventListener('beforeunload',function(e){if(S.recording){e.preventDefault();e.returnValue=''}});
+document.addEventListener('visibilitychange',function(){
+  if(!document.hidden&&S.recording&&!S.wake&&navigator.wakeLock){navigator.wakeLock.request('screen').then(function(w){S.wake=w}).catch(function(){})}
+});
+updateUI();
+})();
+</script>
+</body>
+</html>
